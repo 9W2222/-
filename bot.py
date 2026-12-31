@@ -4,7 +4,6 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import HTTPServer, BaseHTTPRequestHandler
-
 TOKEN = "9048947948:AAGWI0ytGpfVOVjLZOSQPngH5ORMpEq_dlo"
 BASE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
 DATA_DIR = os.environ.get("DATA_DIR", BASE)
