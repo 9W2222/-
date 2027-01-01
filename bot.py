@@ -1621,6 +1621,542 @@ def _upgraded_fuse(self, h):
             for i in range(28):
                 mean_d[i] += d[i] / n_models
         w = self.sel.weights()
- 
+ # ==================== v1000015.9 自适应全量增强补丁（不改旧代码，只追加） ====================
+import math as _v9_m
+from collections import Counter as _v9_C, defaultdict as _v9_DD
+
+def _v9_clamp(x, a, b):
+    return max(a, min(b, x))
+
+def _v9_mean(v):
+    return sum(v) / max(1, len(v))
+
+def _v9_var(v):
+    if not v: return 4.0
+    m = _v9_mean(v)
+    return sum((x - m) ** 2 for x in v) / max(1, len(v))
+
+def _v9_sd(v):
+    return _v9_m.sqrt(max(1e-9, _v9_var(v)))
+
+def _v9_norm(d):
+    t = sum(d) or 1.0
+    return [max(1e-12, x / t) for x in d]
+
+def _v9_sums(h, w=80):
+    return [d.sum_value for d in h[-w:]]
+
+def _v9_groups(h, w=80):
+    return [d.group for d in h[-w:]]
+
+def _v9_entropy(d):
+    return -sum(x * _v9_m.log(max(x, 1e-12)) for x in d)
+
+def _v9_kl(p, q):
+    return sum(p[i] * _v9_m.log(max(p[i], 1e-12) / max(q[i], 1e-12)) for i in range(len(p)))
+
+def _v9_js(p, q):
+    m = [(p[i] + q[i]) * 0.5 for i in range(len(p))]
+    return 0.5 * _v9_kl(p, m) + 0.5 * _v9_kl(q, m)
+
+def _v9_softmax(xs, temp=1.0):
+    temp = max(0.25, float(temp))
+    m = max(xs)
+    ex = [_v9_m.exp(_v9_clamp((x - m) / temp, -40, 0)) for x in xs]
+    return _v9_norm(ex)
+
+def _v9_quantile(v, q):
+    if not v: return 0.0
+    s = sorted(v)
+    return s[min(len(s) - 1, max(0, int(q * (len(s) - 1))))]
+
+def _v9_ema(v, a=0.3):
+    if not v: return 0.0
+    x = v[0]
+    for y in v[1:]:
+        x = a * y + (1 - a) * x
+    return x
+
+def _v9_autocorr(v, lag):
+    n = len(v)
+    if n <= lag + 2: return 0.0
+    m = _v9_mean(v)
+    num = sum((v[i] - m) * (v[i - lag] - m) for i in range(lag, n))
+    den = sum((x - m) ** 2 for x in v) or 1.0
+    return num / den
+
+def _v9_bayes_post(prior, like):
+    out = [prior[i] * like[i] for i in range(len(prior))]
+    t = sum(out) or 1.0
+    return [x / t for x in out]
+
+# ---------- 1. 新增模型/算法/公式 ----------
+def v9_digit_conv(h):
+    seg = h[-100:]
+    n = len(seg)
+    if n < 10: return _v9_norm(SUM_PMF_RAW[:])
+    d1 = [2.0] * 10; d2 = [2.0] * 10; d3 = [2.0] * 10
+    for i, d in enumerate(seg):
+        w = _v9_m.exp(-(n - 1 - i) / 24.0)
+        d1[d.hundreds] += w; d2[d.tens] += w; d3[d.ones] += w
+    d1 = _v9_norm(d1); d2 = _v9_norm(d2); d3 = _v9_norm(d3)
+    out = [0.0] * 28
+    for a in range(10):
+        for b in range(10):
+            ab = a + b; pab = d1[a] * d2[b]
+            for c in range(10):
+                out[ab + c] += pab * d3[c]
+    out = _v9_norm(out)
+    return _v9_norm([0.68 * out[i] + 0.32 * SUM_PMF_RAW[i] for i in range(28)])
+
+def v9_sum_span_model(h):
+    seg = h[-100:]
+    n = len(seg)
+    if n < 12: return _v9_norm(SUM_PMF_RAW[:])
+    joint = _v9_DD(float)
+    for i, d in enumerate(seg):
+        w = _v9_m.exp(-(n - 1 - i) / 30.0)
+        sp = max(d.hundreds, d.tens, d.ones) - min(d.hundreds, d.tens, d.ones)
+        joint[(d.sum_value, sp)] += w
+    span_prob = _v9_DD(float)
+    tot = sum(joint.values()) or 1.0
+    for (s, sp), w in joint.items():
+        span_prob[sp] += w / tot
+    out = [0.0] * 28
+    for s in range(28):
+        w = 0.0
+        for sp, p in span_prob.items():
+            w += p * SUM_PMF_RAW[s] * (0.8 + 0.25 * sp / 9.0)
+        out[s] = w + 0.35 * joint.get((s, 3), 0.0)
+    out = _v9_norm([x + 0.05 * SUM_PMF_RAW[i] for i, x in enumerate(out)])
+    return _v9_norm([0.65 * out[i] + 0.35 * SUM_PMF_RAW[i] for i in range(28)])
+
+def v9_hmm_forward(h, states=3):
+    v = _v9_sums(h, 90)
+    n = len(v)
+    if n < 12: return _v9_norm(SUM_PMF_RAW[:])
+    mus = [7.5, 13.5, 19.5] if states == 3 else [8.5, 12.5, 15.5, 19.5]
+    sig = 4.1
+    k = len(mus)
+    A = [[0.88 if i == j else 0.12 / (k - 1) for j in range(k)] for i in range(k)]
+    alpha = [1.0 / k] * k
+    for y in v:
+        em = [_v9_m.exp(-0.5 * ((y - mus[j]) / sig) ** 2) + 1e-12 for j in range(k)]
+        na = []
+        for j in range(k):
+            na.append(em[j] * sum(alpha[i] * A[i][j] for i in range(k)))
+        t = sum(na) or 1.0
+        alpha = [x / t for x in na]
+    nxt = [sum(alpha[i] * A[i][j] for i in range(k)) for j in range(k)]
+    out = [0.0] * 28
+    for j in range(k):
+        g = gm(mus[j], sig)
+        for s in range(28):
+            out[s] += nxt[j] * g[s]
+    return _v9_norm([0.72 * out[i] + 0.28 * SUM_PMF_RAW[i] for i in range(28)])
+
+def v9_ppm_group(h, max_order=3):
+    gs = _v9_groups(h, 130)
+    n = len(gs)
+    if n < 10: return _v9_norm(SUM_PMF_RAW[:])
+    gp = {g: 0.0 for g in GROUP_NAMES}
+    weights = [0.10, 0.25, 0.35, 0.30]
+    for order in range(0, max_order + 1):
+        w = weights[order]
+        if order == 0:
+            for g in GROUP_NAMES: gp[g] += w * THEO_GP[g]
+            continue
+        if n <= order: continue
+        ctx = tuple(gs[-order:])
+        cnt = _v9_C(); total = 0
+        for i in range(order, n):
+            if tuple(gs[i - order:i]) == ctx:
+                cnt[gs[i]] += 1; total += 1
+        for g in GROUP_NAMES:
+            gp[g] += w * (cnt.get(g, 0) + 1.6 * THEO_GP[g]) / (total + 1.6)
+    t = sum(gp.values()) or 1.0
+    return gd({g: gp[g] / t for g in GROUP_NAMES})
+
+def v9_markov_higher(h):
+    gs = _v9_groups(h, 140)
+    n = len(gs)
+    if n < 14: return _v9_norm(SUM_PMF_RAW[:])
+    t1 = _v9_DD(_v9_C); t2 = _v9_DD(_v9_C); t3 = _v9_DD(_v9_C)
+    for i in range(1, n):
+        t1[gs[i - 1]][gs[i]] += 1
+        if i >= 2: t2[(gs[i - 2], gs[i - 1])][gs[i]] += 1
+        if i >= 3: t3[(gs[i - 3], gs[i - 2], gs[i - 1])][gs[i]] += 1
+    gp = {g: 0.0 for g in GROUP_NAMES}
+    contexts = [(t1.get(gs[-1], {}), 0.35, 2.0),
+                (t2.get((gs[-2], gs[-1]), {}), 0.35, 1.5),
+                (t3.get((gs[-3], gs[-2], gs[-1]), {}), 0.30, 1.2)]
+    for cnt, w, alpha in contexts:
+        tot = sum(cnt.values()) or 0.0
+        for g in GROUP_NAMES:
+            gp[g] += w * (cnt.get(g, 0) + alpha * THEO_GP[g]) / (tot + alpha)
+    t = sum(gp.values()) or 1.0
+    return gd({g: gp[g] / t for g in GROUP_NAMES})
+
+def v9_hazard_omission(h):
+    if not h: return _v9_norm(SUM_PMF_RAW[:])
+    om_g = {}
+    for g in GROUP_NAMES:
+        c = 0
+        for d in reversed(h):
+            if d.group == g: break
+            c += 1
+        om_g[g] = c
+    gp = {}
+    for g in GROUP_NAMES:
+        haz = 1.0 - _v9_m.exp(-0.11 * (om_g[g] + 1) ** 1.22)
+        gp[g] = THEO_GP[g] * (0.86 + 0.42 * haz)
+    t = sum(gp.values()) or 1.0
+    gd0 = gd({g: gp[g] / t for g in GROUP_NAMES})
+    om_s = [0] * 28
+    for s in range(28):
+        c = 0
+        for d in reversed(h):
+            if d.sum_value == s: break
+            c += 1
+        om_s[s] = c
+    out = [gd0[s] * (1.0 + 0.005 * min(90, om_s[s])) for s in range(28)]
+    out = _v9_norm(out)
+    return _v9_norm([0.72 * out[i] + 0.28 * SUM_PMF_RAW[i] for i in range(28)])
+
+def v9_bocpd_changepoint(h):
+    v = _v9_sums(h, 70)
+    n = len(v)
+    if n < 14: return _v9_norm(SUM_PMF_RAW[:])
+    best_t, best_sc = 0, 1e18
+    for t in range(max(3, n - 24), n - 2):
+        a = v[t:]; b = v[:t]
+        va = _v9_var(a) or 4.0; vb = _v9_var(b) or 4.0
+        sc = len(a) * _v9_m.log(va + 1e-6) + len(b) * _v9_m.log(vb + 1e-6)
+        if sc < best_sc:
+            best_sc, best_t = sc, t
+    rec = v[best_t:] if best_t < n else v[-8:]
+    mu = _v9_mean(rec); sd = _v9_sd(rec)
+    return gm(_v9_clamp(mu, 0, 27), _v9_clamp(sd, 2.4, 6.8))
+
+def v9_axis_beta_binom(h):
+    seg = h[-70:]
+    n = len(seg)
+    if n < 10: return _v9_norm(SUM_PMF_RAW[:])
+    big = sum(1 for d in seg if d.sum_value >= 14)
+    odd = sum(1 for d in seg if d.sum_value % 2)
+    p_big = (4.0 + big) / (8.0 + n)
+    p_odd = (4.0 + odd) / (8.0 + n)
+    gp = {}
+    for g in GROUP_NAMES:
+        pb = p_big if g[0] == "大" else 1 - p_big
+        po = p_odd if g[1] == "单" else 1 - p_odd
+        gp[g] = max(0.03, pb * po)
+    t = sum(gp.values()) or 1.0
+    return gd({g: gp[g] / t for g in GROUP_NAMES})
+
+def v9_dirichlet_decay(h):
+    seg = h[-100:]
+    n = len(seg)
+    if n < 10: return _v9_norm(SUM_PMF_RAW[:])
+    cnt = [0.0] * 28
+    for i, d in enumerate(seg):
+        w = _v9_m.exp(-(n - 1 - i) / 22.0)
+        cnt[d.sum_value] += w
+    tot = sum(cnt) + 14.0
+    return _v9_norm([(cnt[s] + 14.0 * SUM_PMF_RAW[s]) / tot for s in range(28)])
+
+def v9_bayes_bma(h):
+    if len(h) < 16: return _v9_norm(SUM_PMF_RAW[:])
+    m1 = kde(h); m2 = v9_markov_higher(h); m3 = v9_digit_conv(h); m4 = SUM_PMF_RAW[:]
+    r5 = [d.sum_value for d in h[-5:]]
+    def ml(d): return sum(_v9_m.log(max(d[x], 1e-9)) for x in r5) / 5.0
+    ws = [_v9_m.exp(ml(d)) for d in (m1, m2, m3, m4)]
+    t = sum(ws) or 1.0; w = [x / t for x in ws]
+    return _v9_norm([w[0] * m1[i] + w[1] * m2[i] + w[2] * m3[i] + w[3] * m4[i] for i in range(28)])
+
+def v9_bayes_mcmc(h, gibbs=False):
+    v = _v9_sums(h, 40); n = len(v)
+    if n < 10: return _v9_norm(SUM_PMF_RAW[:])
+    rng = RNG(hseed(h, "v9g" if gibbs else "v9mh"))
+    if gibbs:
+        mu = 13.5; s2 = 4.0; sp = []
+        for it in range(200):
+            prec = n / max(s2, 1.0) + 0.04
+            mp = (sum(v) / max(s2, 1.0) + 0.54) / prec
+            mu = mp + rng.uni(-1, 1) / _v9_m.sqrt(prec)
+            s2 = (sum((x - mu) ** 2 for x in v) + 20.0) / max(10.0, n + 2.0)
+            if it > 60: sp.append(mu)
+        return gm(_v9_clamp(_v9_mean(sp), 0, 27), _v9_clamp(_v9_m.sqrt(max(s2, 1.0)), 2.5, 7.0))
+    mu = _v9_mean(v); sd = _v9_sd(v); cur = mu; sp = []
+    def lp(x):
+        return -0.5 * ((mu - x) / max(sd / _v9_m.sqrt(n), 0.3)) ** 2 - 0.5 * ((x - 13.5) / 5.0) ** 2
+    for it in range(200):
+        np = cur + rng.uni(-1, 1) * 1.4
+        if rng.next() < _v9_m.exp(lp(np) - lp(cur)): cur = np
+        if it > 60: sp.append(cur)
+    return gm(_v9_clamp(_v9_mean(sp), 0, 27), _v9_clamp(sd, 2.5, 7.0))
+
+def v9_kalman_adaptive(h):
+    v = _v9_sums(h, 55); n = len(v)
+    if n < 8: return _v9_norm(SUM_PMF_RAW[:])
+    x = v[0]; P = 1.0; Q = 2.0; R = 6.0; inns = []
+    for y in v:
+        Pp = P + Q; K = Pp / (Pp + R); inn = y - x
+        inns.append(inn); x += K * inn; P = (1 - K) * Pp
+        if len(inns) >= 5:
+            iv = _v9_mean([z * z for z in inns[-5:]])
+            Q = _v9_clamp(0.8 * Q + 0.2 * iv * 0.18, 0.5, 8.0)
+            R = _v9_clamp(0.9 * R + 0.1 * iv, 2.0, 12.0)
+    return gm(_v9_clamp(x, 0, 27), _v9_clamp(_v9_m.sqrt(P + R), 2.5, 7.0))
+
+def v9_holt_winters(h, period=7):
+    v = _v9_sums(h, 100); n = len(v)
+    if n < period * 2 + 4: return _v9_norm(SUM_PMF_RAW[:])
+    level = _v9_mean(v[:period])
+    trend = (_v9_mean(v[period:2 * period]) - level) / period
+    seas = [v[i] - level for i in range(period)]
+    a, b, g = 0.32, 0.12, 0.18
+    for t in range(period, n):
+        si = t % period; so = seas[si]
+        nl = a * (v[t] - so) + (1 - a) * (level + trend)
+        nt = b * (nl - level) + (1 - b) * trend
+        seas[si] = g * (v[t] - nl) + (1 - g) * so
+        level, trend = nl, nt
+    pred = level + trend + seas[n % period]
+    return gm(_v9_clamp(pred, 0, 27), 4.4)
+
+def v9_garch_vol(h, gjr=False):
+    v = _v9_sums(h, 45)
+    if len(v) < 10: return _v9_norm(SUM_PMF_RAW[:])
+    mu = _v9_mean(v); res = [x - mu for x in v]
+    var = _v9_mean([r * r for r in res]) or 4.0
+    for r in res[-28:]:
+        r2 = r * r * (1.15 if (gjr and r < 0) else 1.0)
+        var = 0.05 * var + 0.15 * r2 + 0.75 * var
+    return gm(_v9_clamp(mu, 0, 27), _v9_clamp(_v9_m.sqrt(max(var, 1.0)), 2.0, 7.5))
+
+def v9_yule_walker_ar(h, p=4):
+    v = _v9_sums(h, 65); n = len(v)
+    if n < 20: return _v9_norm(SUM_PMF_RAW[:])
+    mu = _v9_mean(v); x = [z - mu for z in v]
+    r = [sum(x[i] * x[i - lag] for i in range(lag, n)) / max(1, n - lag) for lag in range(p + 1)]
+    if r[0] <= 1e-9: return _v9_norm(SUM_PMF_RAW[:])
+    A = [[r[abs(i - j)] for j in range(p)] for i in range(p)]
+    b = [r[i + 1] for i in range(p)]
+    for i in range(p): A[i][i] += 1e-5
+    co = solve(A, b)
+    pr = mu + sum(co[j] * x[-1 - j] for j in range(p))
+    return gm(_v9_clamp(pr, 0, 27), 4.5)
+
+def v9_fft_multi(h):
+    v = _v9_sums(h, 65); n = len(v)
+    if n < 16: return _v9_norm(SUM_PMF_RAW[:])
+    mu = _v9_mean(v); c = [z - mu for z in v]
+    peaks = []
+    for k in range(1, min(14, n // 2)):
+        re = sum(c[t] * _v9_m.cos(2 * _v9_m.pi * k * t / n) for t in range(n))
+        im = sum(c[t] * _v9_m.sin(2 * _v9_m.pi * k * t / n) for t in range(n))
+        peaks.append((re * re + im * im, k, re, im))
+    peaks.sort(reverse=True)
+    pred = mu
+    for _, k, re, im in peaks[:3]:
+        amp = _v9_m.sqrt(re * re + im * im) / n
+        ph = _v9_m.atan2(im, re)
+        pred += amp * _v9_m.cos(2 * _v9_m.pi * k + ph)
+    return gm(_v9_clamp(pred, 0, 27), 4.6)
+
+def v9_wavelet_db4(h):
+    v = _v9_sums(h, 64); n = len(v)
+    if n < 16: return _v9_norm(SUM_PMF_RAW[:])
+    ker = [0.4829629, 0.8365163, 0.2241438, -0.1294095]
+    m = 1
+    while m * 2 <= n: m *= 2
+    seq = v[-m:]
+    ap = [sum(ker[k] * seq[i + k] for k in range(4)) for i in range(0, m - 3, 2)]
+    return gm(_v9_clamp(_v9_mean(ap), 0, 27), 4.5)
+
+def v9_wavelet_haar(h):
+    v = _v9_sums(h, 64); n = len(v)
+    if n < 12: return _v9_norm(SUM_PMF_RAW[:])
+    m = 1
+    while m * 2 <= n: m *= 2
+    seq = v[-m:]
+    ap = [(seq[2 * i] + seq[2 * i + 1]) / 1.414 for i in range(m // 2)]
+    return gm(_v9_clamp(_v9_mean(ap), 0, 27), 4.5)
+
+def v9_kde_reflect(h):
+    v = _v9_sums(h, 45); n = len(v)
+    if n < 8: return _v9_norm(SUM_PMF_RAW[:])
+    sd = _v9_sd(v)
+    bw = _v9_clamp(1.06 * sd * (n ** -0.2), 1.4, 3.8)
+    out = [0.0] * 28
+    for x in v:
+        for k in range(28):
+            d = abs(k - x)
+            w = _v9_m.exp(-0.5 * (d / bw) ** 2)
+            if k + x < 27:
+                w += 0.08 * _v9_m.exp(-0.5 * ((k + x) / bw) ** 2)
+            out[k] += w
+    out = _v9_norm(out)
+    return _v9_norm([0.7 * out[i] + 0.3 * SUM_PMF_RAW[i] for i in range(28)])
+
+def v9_online_logreg(h):
+    if len(h) < 25: return _v9_norm(SUM_PMF_RAW[:])
+    seq = h[-100:]
+    def feat(d):
+        s = d.sum_value
+        return [1.0, (s - 13.5) / 5.0, 1.0 if s % 2 else -1.0,
+                1.0 if s >= 14 else -1.0, (s % 10 - 4.5) / 5.0]
+    W = [[0.0] * 5 for _ in range(4)]
+    lr = 0.045
+    for i in range(1, len(seq)):
+        x = feat(seq[i - 1]); y = GROUP_NAMES.index(seq[i].group)
+        logits = [sum(W[c][j] * x[j] for j in range(5)) for c in range(4)]
+        pr = _v9_softmax(logits, 1.0)
+        for c in range(4):
+            err = pr[c] - (1.0 if c == y else 0.0)
+            for j in range(5): W[c][j] -= lr * err * x[j]
+    x = feat(seq[-1])
+    logits = [sum(W[c][j] * x[j] for j in range(5)) for c in range(4)]
+    pr = _v9_softmax(logits, 1.0)
+    gp = {GROUP_NAMES[c]: 0.5 * pr[c] + 0.5 * THEO_GP[GROUP_NAMES[c]] for c in range(4)}
+    s = sum(gp.values()) or 1.0
+    return gd({g: gp[g] / s for g in GROUP_NAMES})
+
+def v9_gbdt_stumps(h):
+    v = _v9_sums(h, 65); n = len(v)
+    if n < 16: return _v9_norm(SUM_PMF_RAW[:])
+    base = _v9_mean(v[:-5])
+    X = [[v[i - 3], v[i - 2], v[i - 1]] for i in range(3, n - 1)]
+    Y = [v[i] - base for i in range(3, n - 1)]
+    pred = [0.0] * len(X)
+    for _ in range(4):
+        res = [Y[i] - pred[i] for i in range(len(X))]
+        best = None; best_sc = -1e18
+        for f in range(3):
+            vals_ = sorted(set(x[f] for x in X))
+            step = max(1, len(vals_) // 8)
+            for thr in vals_[::step]:
+                left = [res[i] for i in range(len(X)) if X[i][f] <= thr]
+                right = [res[i] for i in range(len(X)) if X[i][f] > thr]
+                if not left or not right: continue
+                ml = _v9_mean(left); mr = _v9_mean(right)
+                sc = len(left) * ml * ml + len(right) * mr * mr
+                if sc > best_sc:
+                    best_sc = sc; best = (f, thr, ml, mr)
+        if not best: break
+        f, thr, ml, mr = best
+        for i in range(len(X)):
+            pred[i] += ml if X[i][f] <= thr else mr
+    now = [v[-3], v[-2], v[-1]]
+    pr = base
+    if best:
+        f, thr, ml, mr = best
+        pr += ml if now[f] <= thr else mr
+    return gm(_v9_clamp(pr, 0, 27), 4.5)
+
+def v9_esn_reservoir(h):
+    v = _v9_sums(h, 65); n = len(v)
+    if n < 16: return _v9_norm(SUM_PMF_RAW[:])
+    rng = RNG(hseed(h, "v9esn"))
+    N = 12
+    W = [[rng.uni(-0.6, 0.6) for _ in range(N)] for _ in range(N)]
+    win = [rng.uni(-0.4, 0.4) for _ in range(N)]
+    state = [0.0] * N; states = []; targets = []
+    for i in range(1, n):
+        u = (v[i - 1] - 13.5) / 5.0
+        ns = []
+        for j in range(N):
+            s = win[j] * u + 0.35 * sum(W[j][k] * state[k] for k in range(N))
+            ns.append(_v9_m.tanh(s))
+        state = ns
+        if i < n - 1:
+            states.append(state[:]); targets.append(v[i] - 13.5)
+    if len(states) < 8: return gm(_v9_mean(v), 4.5)
+    m = N; A = [[0.0] * m for _ in range(m)]; b = [0.0] * m
+    for st, y in zip(states[-30:], targets[-30:]):
+        for i in range(m):
+            b[i] += st[i] * y
+            for j in range(m): A[i][j] += st[i] * st[j]
+    for i in range(m): A[i][i] += 2.0
+    w = solve(A, b)
+    u = (v[-1] - 13.5) / 5.0
+    ps = [_v9_m.tanh(win[j] * u + 0.35 * sum(W[j][k] * state[k] for k in range(N))) for j in range(N)]
+    pred = 13.5 + sum(ps[i] * w[i] for i in range(m))
+    return gm(_v9_clamp(pred, 0, 27), 4.5)
+
+def v9_lstm_gru_model(h, gru=False):
+    v = _v9_sums(h, 65)
+    if len(v) < 20: return _v9_norm(SUM_PMF_RAW[:])
+    hc = 0.0; c = 0.0
+    for x in v[-32:]:
+        xn = (x - 13.5) / 5.0
+        if gru:
+            z = 1 / (1 + _v9_m.exp(-(0.4 * hc + xn)))
+            r = 1 / (1 + _v9_m.exp(-(0.5 * hc - xn)))
+            hc = (1 - z) * hc + z * _v9_m.tanh(r * hc + xn)
+        else:
+            f = 1 / (1 + _v9_m.exp(-(0.5 * hc + xn)))
+            i = 1 / (1 + _v9_m.exp(-(0.3 * hc - xn)))
+            o = 1 / (1 + _v9_m.exp(-(0.2 * hc + 0.5 * xn)))
+            c = f * c + i * _v9_m.tanh(xn); hc = o * _v9_m.tanh(c)
+    return gm(_v9_clamp(13.5 + 5.0 * hc, 0, 27), 4.6)
+
+def v9_attention_model(h):
+    v = _v9_sums(h, 65); n = len(v)
+    if n < 16: return _v9_norm(SUM_PMF_RAW[:])
+    q = (v[-1] - 13.5) / 5.0
+    sc = [q * (v[i] - 13.5) / 5.0 for i in range(n - 1)]
+    w = _v9_softmax(sc, 1.0)
+    pr = sum(w[i] * v[i + 1] for i in range(n - 1))
+    return gm(_v9_clamp(pr, 0, 27), 4.6)
+
+def v9_q_learning_group(h):
+    if len(h) < 35: return _v9_norm(SUM_PMF_RAW[:])
+    Q = [[0.0] * 4 for _ in range(4)]
+    a, gm_ = 0.12, 0.8
+    seq = h[-110:]
+    for i in range(1, len(seq)):
+        st = GROUP_NAMES.index(seq[i - 1].group)
+        ac = GROUP_NAMES.index(seq[i].group)
+        rw = 1.0 if seq[i].group == seq[i - 1].group else 0.0
+        nm = max(Q[ac]) if i < len(seq) - 1 else 0.0
+        Q[st][ac] += a * (rw + gm_ * nm - Q[st][ac])
+    last = GROUP_NAMES.index(h[-1].group)
+    row = Q[last]
+    ex = _v9_softmax(row, 1.0)
+    gp = {GROUP_NAMES[c]: 0.35 * ex[c] + 0.65 * THEO_GP[GROUP_NAMES[c]] for c in range(4)}
+    s = sum(gp.values()) or 1.0
+    return gd({g: gp[g] / s for g in GROUP_NAMES})
+
+def v9_bandit_ucb(h):
+    seg = h[-70:]
+    if len(seg) < 12: return _v9_norm(SUM_PMF_RAW[:])
+    cnt = _v9_C(d.group for d in seg); n = len(seg)
+    scores = {}
+    lt = _v9_m.log(max(2, n))
+    for g in GROUP_NAMES:
+        emp = cnt.get(g, 0) / max(1, n)
+        bonus = _v9_m.sqrt(2 * lt / max(1, cnt.get(g, 0) + 1))
+        scores[g] = emp + bonus
+    ex = _v9_softmax([scores[g] for g in GROUP_NAMES], 0.8)
+    gp = {GROUP_NAMES[i]: 0.35 * ex[i] + 0.65 * THEO_GP[GROUP_NAMES[i]] for i in range(4)}
+    s = sum(gp.values()) or 1.0
+    return gd({g: gp[g] / s for g in GROUP_NAMES})
+
+def v9_particle_filter(h):
+    v = _v9_sums(h, 45); n = len(v)
+    if n < 10: return _v9_norm(SUM_PMF_RAW[:])
+    rng = RNG(hseed(h, "v9pf"))
+    N = 36
+    ps = [rng.uni(3, 24) for _ in range(N)]
+    ws = [1.0 / N] * N
+    for y in v[-22:]:
+        ws = [ws[i] * _v9_m.exp(-0.5 * ((y - ps[i]) / 3.4) ** 2) + 1e-12 for i in range(N)]
+        t = sum(ws) or 1.0; ws = [z / t for z in ws]
+        ps = [_v9_clamp(ps[i] + rng.uni(-0.7, 0.7), 0, 27) for i in range(N)]
+    mu = sum(ps[i] * ws[i] for i in range(N))
+    var = sum(ws[i] * (ps[i] - mu) ** 2 for i in range(N))
+    return gm(_v9_clamp(mu, 0, 27), _v9_clamp(_v9_m.sqrt(max(var,
 if __name__ == "__main__":
     main()
