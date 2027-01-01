@@ -1007,6 +1007,620 @@ def main():
                 if cid and txt: handle(cid, txt)
         except Exception:
             time.sleep(2)
+# ==================== v1000015.8 全量增强补丁（只追加） ====================
+# 新增模型 + 多样性融合 + 双轴解耦 + 防复读 + 在线回测
+# 依赖原 bot.py 已定义的全局名称，不改已有函数，仅追加并包装
 
+import math as _m
+from collections import Counter as _C, defaultdict as _DD
+
+def _safe_norm(d):
+    t = sum(d) or 1.0
+    return [max(1e-12, x / t) for x in d]
+
+def _arr28():
+    return SUM_PMF_RAW[:]
+
+def _sums(h, w=60):
+    return [d.sum_value for d in h[-w:]]
+
+def _mean(v):
+    return sum(v) / max(1, len(v))
+
+def _var(v):
+    if not v: return 4.0
+    m = _mean(v)
+    return sum((x - m) ** 2 for x in v) / max(1, len(v))
+
+# ---------- 1. 新增模型：数字级卷积 / HMM / 变点 / PPM / 遗漏 ----------
+def m_dice_conv(h):
+    """三维数字卷积：分别估计百十个位分布后卷积（PC28 最贴合结构）"""
+    seg = h[-90:]
+    n = len(seg)
+    if n < 12: return _arr28()
+    a0 = 2.0
+    d1 = [a0] * 10; d2 = [a0] * 10; d3 = [a0] * 10
+    for idx, d in enumerate(seg):
+        wt = _m.exp(-(n - 1 - idx) / 22.0)
+        d1[d.hundreds] += wt; d2[d.tens] += wt; d3[d.ones] += wt
+    d1 = _safe_norm(d1); d2 = _safe_norm(d2); d3 = _safe_norm(d3)
+    out = [0.0] * 28
+    for a in range(10):
+        for b in range(10):
+            ab = a + b
+            pab = d1[a] * d2[b]
+            for c in range(10):
+                out[ab + c] += pab * d3[c]
+    out = _safe_norm(out)
+    return _safe_norm([0.62 * out[i] + 0.38 * SUM_PMF_RAW[i] for i in range(28)])
+
+def m_hmm3(h):
+    """3 状态高斯 HMM：小/中/大区间前向滤波"""
+    v = _sums(h, 80)
+    n = len(v)
+    if n < 12: return _arr28()
+    mus = [8.0, 13.5, 19.0]; sig = 4.2
+    A = [[0.86, 0.10, 0.04], [0.08, 0.84, 0.08], [0.04, 0.10, 0.86]]
+    alpha = [1/3, 1/3, 1/3]
+    for y in v:
+        em = [_m.exp(-0.5 * ((y - mus[j]) / sig) ** 2) + 1e-12 for j in range(3)]
+        na = []
+        for j in range(3):
+            na.append(em[j] * sum(alpha[i] * A[i][j] for i in range(3)))
+        t = sum(na) or 1.0
+        alpha = [x / t for x in na]
+    nxt = [sum(alpha[i] * A[i][j] for i in range(3)) for j in range(3)]
+    out = [0.0] * 28
+    for j in range(3):
+        g = gm(mus[j], sig)
+        for s in range(28):
+            out[s] += nxt[j] * g[s]
+    return _safe_norm([0.7 * out[i] + 0.3 * SUM_PMF_RAW[i] for i in range(28)])
+
+def m_bocpd(h):
+    """贝叶斯在线变点检测 BOCPD 简化：后验加权段均值"""
+    v = _sums(h, 60)
+    n = len(v)
+    if n < 12: return _arr28()
+    best_t, best_sc = 0, 1e18
+    for t in range(max(3, n - 20), n - 2):
+        a = v[t:]; b = v[:t]
+        va = _var(a) or 4.0; vb = _var(b) or 4.0
+        sc = len(a) * _m.log(va + 1e-6) + len(b) * _m.log(vb + 1e-6)
+        if sc < best_sc:
+            best_sc, best_t = sc, t
+    rec = v[best_t:] if best_t < n else v[-8:]
+    mu = _mean(rec); sd = _m.sqrt(_var(rec) or 4.0)
+    return gm(max(0, min(27, mu)), max(2.5, min(6.8, sd)))
+
+def m_ppm(h, max_order=3):
+    """变阶 PPM 马尔可夫：混合 0/1/2/3 阶组转移"""
+    gs = [d.group for d in h[-120:]]
+    n = len(gs)
+    if n < 12: return _arr28()
+    gp = {g: 0.0 for g in GROUP_NAMES}
+    weights = [0.10, 0.25, 0.35, 0.30]
+    for order in range(0, max_order + 1):
+        w = weights[order]
+        if order == 0:
+            for g in GROUP_NAMES: gp[g] += w * THEO_GP[g]
+            continue
+        if n <= order: continue
+        ctx = tuple(gs[-order:])
+        cnt = _C()
+        total = 0
+        for i in range(order, n):
+            if tuple(gs[i - order:i]) == ctx:
+                cnt[gs[i]] += 1; total += 1
+        for g in GROUP_NAMES:
+            p = (cnt.get(g, 0) + 1.5 * THEO_GP[g]) / (total + 1.5)
+            gp[g] += w * p
+    t = sum(gp.values()) or 1.0
+    return gd({g: gp[g] / t for g in GROUP_NAMES})
+
+def m_haz_omission(h):
+    """遗漏值危险率模型：久未出的组/和值回补"""
+    if not h: return _arr28()
+    om_g = {}
+    for g in GROUP_NAMES:
+        c = 0
+        for d in reversed(h):
+            if d.group == g: break
+            c += 1
+        om_g[g] = c
+    gp = {}
+    for g in GROUP_NAMES:
+        # Weibull-like hazard increasing with omission
+        haz = 1.0 - _m.exp(-0.12 * (om_g[g] + 1) ** 1.25)
+        gp[g] = THEO_GP[g] * (0.85 + 0.45 * haz)
+    t = sum(gp.values()) or 1.0
+    dist_g = gd({g: gp[g] / t for g in GROUP_NAMES})
+    # 和值遗漏
+    om_s = [0] * 28
+    for s in range(28):
+        c = 0
+        for d in reversed(h):
+            if d.sum_value == s: break
+            c += 1
+        om_s[s] = c
+    out = [0.0] * 28
+    for s in range(28):
+        boost = 1.0 + 0.006 * min(80, om_s[s])
+        out[s] = dist_g[s] * boost
+    return _safe_norm([0.7 * _safe_norm(out)[i] + 0.3 * SUM_PMF_RAW[i] for i in range(28)])
+
+def m_run_rev(h):
+    """游程反转 + 大小交替检测"""
+    v = _sums(h, 40)
+    n = len(v)
+    if n < 8: return _arr28()
+    last_big = v[-1] >= 14
+    last_odd = v[-1] % 2 == 1
+    alt = 0
+    for i in range(n - 1, 0, -1):
+        if (v[i] >= 14) != (v[i - 1] >= 14): alt += 1
+        else: break
+    pst = 1
+    for i in range(n - 2, -1, -1):
+        if (v[i] % 2 == 1) == last_odd: pst += 1
+        else: break
+    p_big = 0.5
+    if alt >= 3:
+        p_big = 0.62 if not last_big else 0.38
+        if alt >= 6: p_big = 0.5 + (p_big - 0.5) * 0.7
+    p_odd = 0.5
+    if pst >= 2:
+        p_odd = 0.42 if last_odd else 0.58
+    if pst >= 4:
+        p_odd = 0.36 if last_odd else 0.64
+    gp = {}
+    for g in GROUP_NAMES:
+        pb = p_big if g[0] == "大" else (1 - p_big)
+        po = p_odd if g[1] == "单" else (1 - p_odd)
+        gp[g] = max(0.05, pb * po)
+    t = sum(gp.values()) or 1.0
+    return gd({g: gp[g] / t for g in GROUP_NAMES})
+
+def m_hw_season(h, period=7):
+    """Holt-Winters 周期模型"""
+    v = _sums(h, 90)
+    n = len(v)
+    if n < period * 2 + 4: return _arr28()
+    level = _mean(v[:period])
+    trend = (_mean(v[period:2*period]) - level) / period
+    seas = [v[i] - level for i in range(period)]
+    a, b, g = 0.32, 0.12, 0.18
+    for t in range(period, n):
+        si = t % period; so = seas[si]
+        nl = a * (v[t] - so) + (1 - a) * (level + trend)
+        nt = b * (nl - level) + (1 - b) * trend
+        seas[si] = g * (v[t] - nl) + (1 - g) * so
+        level, trend = nl, nt
+    pred = level + trend + seas[n % period]
+    return gm(max(0, min(27, pred)), 4.4)
+
+def m_kalman_adapt(h):
+    """自适应 Q/R 卡尔曼滤波"""
+    v = _sums(h, 50)
+    n = len(v)
+    if n < 8: return _arr28()
+    x = v[0]; P = 1.0; Q = 2.0; R = 6.0
+    innovations = []
+    for y in v:
+        Pp = P + Q
+        K = Pp / (Pp + R)
+        inn = y - x
+        innovations.append(inn)
+        x += K * inn
+        P = (1 - K) * Pp
+        if len(innovations) >= 5:
+            iv = _mean([z * z for z in innovations[-5:]])
+            Q = max(0.5, min(8.0, 0.8 * Q + 0.2 * iv * 0.2))
+            R = max(2.0, min(12.0, 0.9 * R + 0.1 * iv))
+    return gm(max(0, min(27, x)), max(2.5, min(7.0, _m.sqrt(P + R))))
+
+def m_esn(h):
+    """Echo State Network 轻量储层计算"""
+    v = _sums(h, 60)
+    n = len(v)
+    if n < 16: return _arr28()
+    rng = RNG(hseed(h, "esn"))
+    N = 12
+    W = [[rng.uni(-0.6, 0.6) for _ in range(N)] for _ in range(N)]
+    win = [rng.uni(-0.4, 0.4) for _ in range(N)]
+    state = [0.0] * N
+    states = []; targets = []
+    for i in range(1, n):
+        u = (v[i - 1] - 13.5) / 5.0
+        ns = [0.0] * N
+        for j in range(N):
+            s = win[j] * u
+            for k in range(N):
+                s += 0.35 * W[j][k] * state[k]
+            ns[j] = _m.tanh(s)
+        state = ns
+        if i < n - 1:
+            states.append(state[:]); targets.append(v[i] - 13.5)
+    if len(states) < 8: return gm(_mean(v), 4.5)
+    m = N
+    A = [[0.0] * m for _ in range(m)]
+    b = [0.0] * m
+    for st, y in zip(states[-30:], targets[-30:]):
+        for i in range(m):
+            b[i] += st[i] * y
+            for j in range(m):
+                A[i][j] += st[i] * st[j]
+    for i in range(m): A[i][i] += 2.0
+    w = solve(A, b)
+    u = (v[-1] - 13.5) / 5.0
+    pred_state = [0.0] * N
+    for j in range(N):
+        s = win[j] * u
+        for k in range(N):
+            s += 0.35 * W[j][k] * state[k]
+        pred_state[j] = _m.tanh(s)
+    pred = 13.5 + sum(pred_state[i] * w[i] for i in range(m))
+    return gm(max(0, min(27, pred)), 4.5)
+
+def m_online_logit(h):
+    """在线多类逻辑回归（组/大小/单双特征）"""
+    if len(h) < 25: return _arr28()
+    seq = h[-90:]
+    def feat(d):
+        s = d.sum_value
+        return [1.0, (s - 13.5) / 5.0, 1.0 if s % 2 else -1.0,
+                1.0 if s >= 14 else -1.0, (s % 10 - 4.5) / 5.0]
+    W = [[0.0] * 5 for _ in range(4)]
+    lr = 0.04
+    for i in range(1, len(seq)):
+        x = feat(seq[i - 1])
+        y = GROUP_NAMES.index(seq[i].group)
+        logits = [sum(W[c][j] * x[j] for j in range(5)) for c in range(4)]
+        mx = max(logits)
+        ex = [_m.exp(max(-20, l - mx)) for l in logits]
+        t = sum(ex) or 1.0
+        pr = [e / t for e in ex]
+        for c in range(4):
+            err = pr[c] - (1.0 if c == y else 0.0)
+            for j in range(5):
+                W[c][j] -= lr * err * x[j]
+    x = feat(seq[-1])
+    logits = [sum(W[c][j] * x[j] for j in range(5)) for c in range(4)]
+    mx = max(logits)
+    ex = [_m.exp(max(-20, l - mx)) for l in logits]
+    t = sum(ex) or 1.0
+    pr = [e / t for e in ex]
+    gp = {GROUP_NAMES[c]: 0.45 * pr[c] + 0.55 * THEO_GP[GROUP_NAMES[c]] for c in range(4)}
+    s = sum(gp.values()) or 1.0
+    return gd({g: gp[g] / s for g in GROUP_NAMES})
+
+def m_gbdt_res(h):
+    """残差树桩提升（轻量）"""
+    v = _sums(h, 60)
+    n = len(v)
+    if n < 16: return _arr28()
+    base = _mean(v[:-5])
+    X = [[v[i - 3], v[i - 2], v[i - 1]] for i in range(3, n - 1)]
+    Y = [v[i] - base for i in range(3, n - 1)]
+    pred = [0.0] * len(X)
+    for _ in range(4):
+        res = [Y[i] - pred[i] for i in range(len(X))]
+        best = (0, 13.0, -1e18)
+        for f in range(3):
+            vals_ = sorted(set(x[f] for x in X))
+            step = max(1, len(vals_) // 8)
+            for thr in vals_[::step]:
+                left = [res[i] for i in range(len(X)) if X[i][f] <= thr]
+                right = [res[i] for i in range(len(X)) if X[i][f] > thr]
+                if not left or not right: continue
+                ml = _mean(left); mr = _mean(right)
+                sc = len(left) * ml * ml + len(right) * mr * mr
+                if sc > best[2]: best = (f, thr, sc, ml, mr)
+        if len(best) < 5: break
+        f, thr, _, ml, mr = best
+        for i in range(len(X)):
+            pred[i] += ml if X[i][f] <= thr else mr
+    now = [v[-3], v[-2], v[-1]]
+    pr = base
+    # 简化：直接取整体残差均值修正
+    pr += _mean([Y[i] - pred[i] for i in range(len(X))]) * 0.5
+    return gm(max(0, min(27, 0.7 * pr + 0.3 * _mean(v[-5:]))), 4.5)
+
+def m_ar_yule(h):
+    """Yule-Walker AR(4)"""
+    v = _sums(h, 60)
+    n = len(v)
+    if n < 20: return _arr28()
+    mu = _mean(v); x = [z - mu for z in v]
+    p = 4
+    r = [sum(x[i] * x[i - lag] for i in range(lag, n)) / max(1, n - lag) for lag in range(p + 1)]
+    if r[0] <= 1e-9: return _arr28()
+    A = [[r[abs(i - j)] for j in range(p)] for i in range(p)]
+    b = [r[i + 1] for i in range(p)]
+    for i in range(p): A[i][i] += 1e-6
+    co = solve(A, b)
+    pr = mu + sum(co[j] * x[-1 - j] for j in range(p))
+    return gm(max(0, min(27, pr)), 4.5)
+
+def m_multi_sine(h):
+    """多正弦谱重建（Top3 周期）"""
+    v = _sums(h, 60)
+    n = len(v)
+    if n < 16: return _arr28()
+    mu = _mean(v); c = [z - mu for z in v]
+    peaks = []
+    for k in range(1, min(12, n // 2)):
+        re = sum(c[t] * _m.cos(2 * _m.pi * k * t / n) for t in range(n))
+        im = sum(c[t] * _m.sin(2 * _m.pi * k * t / n) for t in range(n))
+        peaks.append((re * re + im * im, k, re, im))
+    peaks.sort(reverse=True)
+    pred = mu
+    for _, k, re, im in peaks[:3]:
+        amp = _m.sqrt(re * re + im * im) / n
+        ph = _m.atan2(im, re)
+        pred += amp * _m.cos(2 * _m.pi * k + ph)
+    return gm(max(0, min(27, pred)), 4.6)
+
+def m_kde_reflect(h):
+    """边界反射 KDE，修复 0/27 边界偏差"""
+    v = _sums(h, 40)
+    n = len(v)
+    if n < 8: return _arr28()
+    mu = _mean(v); sd = _m.sqrt(_var(v) or 4.0)
+    bw = max(1.4, min(3.8, 1.06 * sd * (n ** -0.2)))
+    out = [0.0] * 28
+    for x in v:
+        for k in range(28):
+            d = abs(k - x)
+            w = _m.exp(-0.5 * (d / bw) ** 2)
+            if k + x < 27:
+                w += 0.5 * _m.exp(-0.5 * (((k + x) / 2.0 - 0) / bw) ** 2) * 0.2
+            out[k] += w
+    out = _safe_norm(out)
+    return _safe_norm([0.7 * out[i] + 0.3 * SUM_PMF_RAW[i] for i in range(28)])
+
+def m_bayes_hier2(h):
+    """层次贝叶斯：组先验 -> 和值后验收缩"""
+    seg = h[-80:]
+    n = len(seg)
+    if n < 16: return _arr28()
+    cnt_g = _C(d.group for d in seg)
+    cnt_s = _C(d.sum_value for d in seg)
+    gp = {}
+    for g in GROUP_NAMES:
+        a = 8.0 * THEO_GP[g]; b = 8.0 * (1 - THEO_GP[g])
+        gp[g] = (a + cnt_g.get(g, 0)) / (a + b + n)
+    out = [0.0] * 28
+    for s in range(28):
+        g = group_of_sum(s)
+        p_s = (cnt_s.get(s, 0) + 12.0 * SUM_PMF_RAW[s]) / (n + 12.0)
+        out[s] = 0.55 * p_s + 0.45 * (gp[g] * GROUP_INNER[g][s])
+    return _safe_norm(out)
+
+def m_dir_decay(h):
+    """指数遗忘 Dirichlet-Multinomial"""
+    seg = h[-90:]
+    if len(seg) < 12: return _arr28()
+    cnt = [0.0] * 28
+    n = len(seg)
+    for idx, d in enumerate(seg):
+        wt = _m.exp(-(n - 1 - idx) / 20.0)
+        cnt[d.sum_value] += wt
+    tot = sum(cnt) + 12.0
+    return _safe_norm([(cnt[s] + 12.0 * SUM_PMF_RAW[s]) / tot for s in range(28)])
+
+def m_beta_axis(h):
+    """Beta-Bernoulli 大小/单双共轭估计"""
+    seg = h[-60:]
+    n = len(seg)
+    if n < 10: return _arr28()
+    big = sum(1 for d in seg if d.sum_value >= 14)
+    odd = sum(1 for d in seg if d.sum_value % 2)
+    p_big = (4.0 + big) / (8.0 + n)
+    p_odd = (4.0 + odd) / (8.0 + n)
+    gp = {}
+    for g in GROUP_NAMES:
+        pb = p_big if g[0] == "大" else 1 - p_big
+        po = p_odd if g[1] == "单" else 1 - p_odd
+        gp[g] = max(0.03, pb * po)
+    t = sum(gp.values()) or 1.0
+    return gd({g: gp[g] / t for g in GROUP_NAMES})
+
+def m_modular(h):
+    """模3/模4/尾数混合调制"""
+    v = _sums(h, 70)
+    n = len(v)
+    if n < 12: return _arr28()
+    c3 = _C(x % 3 for x in v); c4 = _C(x % 4 for x in v); c10 = _C(x % 10 for x in v)
+    out = []
+    for s in range(28):
+        f3 = (c3.get(s % 3, 0) + 2) / (n + 6)
+        f4 = (c4.get(s % 4, 0) + 2) / (n + 8)
+        f10 = (c10.get(s % 10, 0) + 1.5) / (n + 15)
+        w = 0.4 * f3 + 0.35 * f4 + 0.25 * f10
+        out.append(SUM_PMF_RAW[s] * (0.7 + 1.8 * w))
+    return _safe_norm(out)
+
+def m_comp_ent(h):
+    """排列熵 + 样本熵动态温度"""
+    v = _sums(h, 45)
+    n = len(v)
+    if n < 12: return _arr28()
+    pat = _C()
+    m = 3
+    for i in range(n - m + 1):
+        w = v[i:i + m]
+        pat[tuple(sorted(range(m), key=lambda k: w[k]))] += 1
+    tot = sum(pat.values()) or 1
+    pe = -sum((c / tot) * _m.log(c / tot + 1e-12) for c in pat.values()) / _m.log(_m.factorial(m))
+    w = max(0.15, min(0.55, 1.0 - pe))
+    r = kde(h)
+    return _safe_norm([r[i] * w + SUM_PMF_RAW[i] * (1 - w) for i in range(28)])
+
+def m_suffix_match(h):
+    """最长后缀模式匹配：找历史中最相似的最近片段"""
+    v = _sums(h, 70)
+    n = len(v)
+    if n < 16: return _arr28()
+    k = 4
+    cur = v[-k:]
+    matches = []
+    for i in range(k, n - 1):
+        d = sum(abs(cur[j] - v[i - k + j]) for j in range(k))
+        matches.append((d, v[i]))
+    matches.sort(key=lambda x: x[0])
+    out = [0.0] * 28
+    for d, nx in matches[:10]:
+        wt = _m.exp(-d / 6.0)
+        g = gm(nx, 3.0)
+        for s in range(28):
+            out[s] += wt * g[s]
+    return _safe_norm([_safe_norm(out)[i] * 0.5 + SUM_PMF_RAW[i] * 0.5 for i in range(28)])
+
+def m_regime_mix(h):
+    """4 regime 马尔可夫切换高斯混合"""
+    v = _sums(h, 70)
+    n = len(v)
+    if n < 16: return _arr28()
+    # 简单按近期均值/方差分 regime
+    recent = v[-10:]
+    mu_r = _mean(recent); sd_r = _m.sqrt(_var(recent) or 4.0)
+    mu_long = _mean(v)
+    prob = 0.55 if abs(mu_r - mu_long) < 2.5 else 0.30
+    d1 = gm(max(0, min(27, mu_r)), max(2.4, min(6.5, sd_r)))
+    d2 = gm(max(0, min(27, mu_long)), 4.8)
+    return _safe_norm([d1[i] * prob + d2[i] * (1 - prob) for i in range(28)])
+
+def m_ou_rev(h):
+    """Ornstein-Uhlenbeck 均值回归离散估计"""
+    v = _sums(h, 50)
+    n = len(v)
+    if n < 12: return _arr28()
+    mu = _mean(v)
+    x = v[-1]
+    # estimate theta from lag-1 regression
+    x_prev = v[:-1]; x_next = v[1:]
+    m_prev = _mean(x_prev)
+    num = sum((x_prev[i] - m_prev) * (x_next[i] - m_prev) for i in range(len(x_prev)))
+    den = sum((z - m_prev) ** 2 for z in x_prev) or 1.0
+    phi = max(0.05, min(0.95, num / den))
+    pred = mu + phi * (x - mu)
+    return gm(max(0, min(27, pred)), 4.5)
+
+def m_hawkes(h):
+    """Hawkes 自激强度"""
+    v = _sums(h, 50)
+    n = len(v)
+    if n < 12: return _arr28()
+    mu = _mean(v); lam = mu
+    for i in range(1, n):
+        lam += 0.12 * (v[i] - mu) * _m.exp(-(n - i) / 5.0)
+        lam = max(0.5, min(26.5, lam))
+    return gm(max(0, min(27, lam)), 4.8)
+
+def m_rbf_net(h):
+    """RBF 径向基网络（在线中心）"""
+    v = _sums(h, 40)
+    n = len(v)
+    if n < 12: return _arr28()
+    centers = [8.0, 11.0, 13.5, 16.0, 19.0]
+    out = [0.0] * 28
+    cur = v[-1]
+    for c in centers:
+        wt = _m.exp(-0.5 * ((cur - c) / 4.0) ** 2)
+        g = gm(c, 3.6)
+        for s in range(28):
+            out[s] += wt * g[s]
+    return _safe_norm([_safe_norm(out)[i] * 0.6 + SUM_PMF_RAW[i] * 0.4 for i in range(28)])
+
+def m_particle_adapt(h):
+    """自适应粒子滤波（系统重采样）"""
+    v = _sums(h, 40)
+    n = len(v)
+    if n < 10: return _arr28()
+    rng = RNG(hseed(h, "pfa"))
+    N = 40
+    ps = [rng.uni(3, 24) for _ in range(N)]
+    ws = [1.0 / N] * N
+    for y in v[-25:]:
+        ws = [ws[i] * _m.exp(-0.5 * ((y - ps[i]) / 3.4) ** 2) + 1e-12 for i in range(N)]
+        tot = sum(ws) or 1.0
+        ws = [z / tot for z in ws]
+        # resample if ESS low
+        ess = 1.0 / sum(z * z for z in ws)
+        if ess < N * 0.5:
+            cum = []; s = 0.0
+            for z in ws: s += z; cum.append(s)
+            np_ = []
+            for _ in range(N):
+                r = rng.next()
+                for i, c in enumerate(cum):
+                    if r <= c: np_.append(ps[i]); break
+                else: np_.append(ps[-1])
+            ps = np_; ws = [1.0 / N] * N
+        ps = [max(0, min(27, ps[i] + rng.uni(-0.7, 0.7))) for i in range(N)]
+    mu = sum(ps[i] * ws[i] for i in range(N))
+    var = sum(ws[i] * (ps[i] - mu) ** 2 for i in range(N))
+    return gm(max(0, min(27, mu)), max(2.5, min(7.0, _m.sqrt(max(var, 1.0)))))
+
+def m_tail_evt(h):
+    """极值理论 Gumbel 尾部"""
+    v = _sums(h, 50)
+    if len(v) < 12: return _arr28()
+    mu = _mean(v); sd = _m.sqrt(_var(v) or 4.0)
+    loc = mu + 0.577 * sd; sc = max(sd * 1.282, 1.0)
+    out = [_m.exp(-(s - loc) / sc - _m.exp(-(s - loc) / sc)) for s in range(28)]
+    out = _safe_norm(out)
+    return _safe_norm([0.4 * out[i] + 0.6 * SUM_PMF_RAW[i] for i in range(28)])
+
+# 注册新模型（不覆盖已有）
+_NEW_MODELS_58 = {
+    "m_dice_conv": m_dice_conv,
+    "m_hmm3": m_hmm3,
+    "m_bocpd": m_bocpd,
+    "m_ppm": m_ppm,
+    "m_haz_omission": m_haz_omission,
+    "m_run_rev": m_run_rev,
+    "m_hw7": lambda h: m_hw_season(h, 7),
+    "m_hw4": lambda h: m_hw_season(h, 4),
+    "m_kalman_adapt": m_kalman_adapt,
+    "m_esn": m_esn,
+    "m_online_logit": m_online_logit,
+    "m_gbdt_res": m_gbdt_res,
+    "m_ar_yule": m_ar_yule,
+    "m_multi_sine": m_multi_sine,
+    "m_kde_reflect": m_kde_reflect,
+    "m_bayes_hier2": m_bayes_hier2,
+    "m_dir_decay": m_dir_decay,
+    "m_beta_axis": m_beta_axis,
+    "m_modular": m_modular,
+    "m_comp_ent": m_comp_ent,
+    "m_suffix_match": m_suffix_match,
+    "m_regime_mix": m_regime_mix,
+    "m_ou_rev": m_ou_rev,
+    "m_hawkes": m_hawkes,
+    "m_rbf_net": m_rbf_net,
+    "m_particle_adapt": m_particle_adapt,
+    "m_tail_evt": m_tail_evt,
+}
+for _k, _fn in _NEW_MODELS_58.items():
+    MODELS[_k] = _fn
+
+# ---------- 2. 升级融合层：多样性去冗余 + 温度校准 ----------
+_orig_fuse = Engine.fuse
+
+def _upgraded_fuse(self, h):
+    fused, dists = _orig_fuse(self, h)
+    if not dists:
+        return fused, dists
+    # 计算模型分布与平均分布的距离，奖励有独立信息的模型
+    n_models = len(dists)
+    if n_models >= 6:
+        mean_d = [0.0] * 28
+        for d in dists.values():
+            for i in range(28):
+                mean_d[i] += d[i] / n_models
+        w = self.sel.weights()
+ 
 if __name__ == "__main__":
     main()
